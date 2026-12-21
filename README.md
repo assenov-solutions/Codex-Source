@@ -121,6 +121,15 @@ codex-raw --model MODEL_ID send "Explain this in one paragraph."
 codex-raw api-server
 ```
 
+From a Windows source checkout, the repository launcher builds an optimized
+binary and starts it on loopback port 18080 with either verified CreditlandAI
+model:
+
+```powershell
+.\start-codex-raw-local.ps1 -Model gpt-5.6-sol
+.\start-codex-raw-local.ps1 -Model gpt-5.6-terra -SkipBuild
+```
+
 The safe default is `127.0.0.1:8080`. In another terminal:
 
 ```shell
@@ -287,6 +296,13 @@ validated image inputs, common unsupported model-generation controls are
 accepted as compatibility no-ops, function tools remain caller-owned, and text
 requests are stateless. Consult `codex-raw api-server --help` and
 [API.md](API.md) for the exact behavior of the installed version.
+
+`POST /v1/responses` also accepts a strict, non-streaming compatibility shape
+with exactly one `image_generation` tool and one user `input_text`. Raw maps it
+to the existing `gpt-image-2` transport and returns one inline Base64 PNG as an
+`image_generation_call`. This is not a full hosted-tool loop: editing,
+streaming, mixed tools, and arbitrary document `input_file` content are not
+implemented.
 
 ## Security essentials
 

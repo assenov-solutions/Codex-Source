@@ -3,17 +3,24 @@ use std::net::SocketAddr;
 use axum::http::HeaderMap;
 use axum::http::HeaderValue;
 use axum::http::header::AUTHORIZATION;
+use codex_protocol::openai_models::InputModality;
+use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ReasoningEffort;
+use codex_protocol::openai_models::ReasoningEffortPreset;
 use pretty_assertions::assert_eq;
 
 use super::ListenScope;
 use super::authorization_is_valid;
 use super::error_response;
 use super::model_alias_selection;
+use super::model_catalog_entries;
 use super::requires_api_authorization;
 use super::unauthorized_response;
 use super::upstream_status;
 use super::validate_server_options;
+use crate::api_server_response::CapabilityFilter;
+use crate::api_server_response::models_catalog_response;
+use crate::runtime::select_effective_model_slug;
 
 const VALID_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const OTHER_VALID_TOKEN: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
@@ -243,5 +250,184 @@ fn explicit_reasoning_effort_overrides_model_alias() {
     assert_eq!(
         model_alias_selection(Some("gpt-5.6-terra (Unknown)"), None),
         (Some("gpt-5.6-terra (Unknown)".to_string()), None)
+    );
+    assert_eq!(
+        model_alias_selection(Some("auto (High)"), None),
+        (Some("auto".to_string()), Some(ReasoningEffort::High))
+    );
+}
+
+fn sample_preset(
+    slug: &str,
+    display_name: &str,
+    is_default: bool,
+    modalities: Vec<InputModality>,
+) -> ModelPreset {
+    ModelPreset {
+        id: slug.to_string(),
+        model: slug.to_string(),
+        display_name: display_name.to_string(),
+        description: String::new(),
+        default_reasoning_effort: ReasoningEffort::Medium,
+        supported_reasoning_efforts: vec![ReasoningEffortPreset {
+            effort: ReasoningEffort::High,
+            description: String::new(),
+        }],
+        supports_personality: false,
+        additional_speed_tiers: Vec::new(),
+        service_tiers: Vec::new(),
+        default_service_tier: None,
+        is_default,
+        upgrade: None,
+        show_in_picker: true,
+        multi_agent_version: None,
+        availability_nux: None,
+        supported_in_api: true,
+        input_modalities: modalities,
+    }
+}
+
+#[test]
+fn auto_selector_and_retired_configured_default_resolve_to_live_catalog_default() {
+    let catalog = vec![
+        sample_preset(
+            "gpt-5.6-sol",
+            "GPT-5.6 Sol",
+            false,
+            vec![InputModality::Text, InputModality::Image],
+        ),
+        sample_preset(
+            "gpt-6-astra",
+            "GPT-6 Astra",
+            true,
+            vec![InputModality::Text, InputModality::Image],
+        ),
+    ];
+
+    assert_eq!(
+        select_effective_model_slug(Some("auto"), None, &catalog),
+        Some("gpt-6-astra".to_string())
+    );
+    assert_eq!(
+        select_effective_model_slug(None, Some("gpt-5.6-sol"), &catalog),
+        Some("gpt-5.6-sol".to_string())
+    );
+    assert_eq!(
+        select_effective_model_slug(Some("auto"), Some("retired-gpt-5.1"), &catalog),
+        Some("gpt-6-astra".to_string())
+    );
+    assert_eq!(
+        select_effective_model_slug(Some("gpt-5.6-sol"), Some("gpt-6-astra"), &catalog),
+        Some("gpt-5.6-sol".to_string())
+    );
+}
+
+#[test]
+fn model_catalog_emits_capability_metadata_and_filters_by_capability() {
+    let presets = vec![
+        sample_preset(
+            "gpt-6-astra",
+            "GPT-6 Astra",
+            true,
+            vec![InputModality::Text, InputModality::Image],
+        ),
+        sample_preset(
+            "gpt-text-only",
+            "GPT Text",
+            false,
+            vec![InputModality::Text],
+        ),
+    ];
+
+    let without_stt = model_catalog_entries(&presets, false);
+    assert_eq!(without_stt.len(), 4);
+    assert!(!without_stt[0].supports_audio);
+    assert!(without_stt[0].supports_images);
+    assert!(!without_stt[2].supports_images);
+
+    let with_stt = model_catalog_entries(&presets, true);
+    assert!(with_stt.iter().all(|entry| entry.supports_audio));
+
+    let audio_filter =
+        CapabilityFilter::parse_query_pairs(&[("capability".to_string(), "audio".to_string())])
+            .expect("parse audio capability")
+            .expect("audio filter");
+    assert_eq!(
+        without_stt
+            .iter()
+            .filter(|entry| audio_filter.matches(entry))
+            .count(),
+        0
+    );
+    assert_eq!(
+        with_stt
+            .iter()
+            .filter(|entry| audio_filter.matches(entry))
+            .count(),
+        4
+    );
+
+    let image_filter =
+        CapabilityFilter::parse_query_pairs(&[("capability".to_string(), "image".to_string())])
+            .expect("parse image capability")
+            .expect("image filter");
+    assert_eq!(
+        with_stt
+            .iter()
+            .filter(|entry| image_filter.matches(entry))
+            .count(),
+        2
+    );
+
+    let image_gen_filter = CapabilityFilter::parse_query_pairs(&[(
+        "capability".to_string(),
+        "image_generation".to_string(),
+    )])
+    .expect("parse image_generation capability")
+    .expect("image_generation filter");
+    assert_eq!(
+        with_stt
+            .iter()
+            .filter(|entry| image_gen_filter.matches(entry))
+            .count(),
+        4
+    );
+
+    let image_edit_filter = CapabilityFilter::parse_query_pairs(&[(
+        "capability".to_string(),
+        "image_edit".to_string(),
+    )])
+    .expect("parse image_edit capability")
+    .expect("image_edit filter");
+    assert_eq!(
+        with_stt
+            .iter()
+            .filter(|entry| image_edit_filter.matches(entry))
+            .count(),
+        2
+    );
+
+    assert!(
+        CapabilityFilter::parse_query_pairs(&[("capability".to_string(), "unknown".to_string(),)])
+            .is_err()
+    );
+
+    let rendered = models_catalog_response(&with_stt[..1], 1_700_000_000);
+    assert_eq!(rendered["data"][0]["id"], "gpt-6-astra");
+    assert_eq!(rendered["data"][0]["name"], "GPT-6 Astra");
+    assert_eq!(rendered["data"][0]["supports_text"], true);
+    assert_eq!(rendered["data"][0]["supports_audio"], true);
+    assert_eq!(rendered["data"][0]["supports_images"], true);
+    assert_eq!(rendered["data"][0]["supports_image_generation"], true);
+    assert_eq!(rendered["data"][0]["supports_image_edit"], true);
+    assert_eq!(
+        rendered["data"][0]["capabilities"],
+        serde_json::json!({
+            "text_input": true,
+            "audio_input": true,
+            "image_input": true,
+            "image_generation": true,
+            "image_edit": true,
+        })
     );
 }

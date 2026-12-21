@@ -2,7 +2,8 @@ use crate::api_server_wire::ApiError;
 
 pub(crate) const MAX_IMAGE_INPUTS: usize = 10;
 
-const MAX_IMAGE_URL_BYTES: usize = 3 * 1024 * 1024;
+// Base64 overhead for a 15 MiB decoded document scan (~20 MiB + data-URL prefix).
+const MAX_IMAGE_URL_BYTES: usize = 21 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_URL_BYTES: usize = 8 * 1024;
 const DATA_IMAGE_PREFIXES: [&str; 5] = [
     "data:image/png;base64,",

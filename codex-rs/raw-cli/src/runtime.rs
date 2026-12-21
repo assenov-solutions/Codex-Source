@@ -6,6 +6,7 @@ use std::time::UNIX_EPOCH;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
+use codex_api::ImageEditRequest;
 use codex_api::ImageGenerationRequest;
 use codex_api::ImageResponse;
 use codex_api::ImagesClient;
@@ -32,6 +33,7 @@ use codex_models_manager::manager::RefreshStrategy;
 use codex_models_manager::manager::SharedModelsManager;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::TokenUsage;
@@ -57,6 +59,7 @@ pub(crate) struct ResolvedRawModel {
     pub(crate) slug: String,
     pub(crate) use_responses_lite: bool,
     pub(crate) context_window: Option<i64>,
+    pub(crate) supports_native_audio: bool,
 }
 
 /// A caller-owned request. Raw adds no instructions, tools, history, or metadata of its own.
@@ -122,11 +125,20 @@ impl RawRuntime {
     }
 
     pub(crate) async fn resolve_model(&self, requested: Option<&str>) -> ResolvedRawModel {
-        let requested = requested.map(str::to_string);
+        self.resolve_model_with_default(requested, None).await
+    }
+
+    pub(crate) async fn resolve_model_with_default(
+        &self,
+        requested: Option<&str>,
+        configured_default: Option<&str>,
+    ) -> ResolvedRawModel {
+        let catalog = self.list_models().await;
+        let selected = select_effective_model_slug(requested, configured_default, &catalog);
         let model = self
             .models_manager
             .get_default_model(
-                &requested,
+                &selected,
                 /*allow_provider_model_fallback*/ false,
                 RefreshStrategy::OnlineIfUncached,
                 HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
@@ -141,6 +153,7 @@ impl RawRuntime {
             slug: model,
             use_responses_lite: model_info.use_responses_lite,
             context_window: model_info.context_window,
+            supports_native_audio: model_info.input_modalities.contains(&InputModality::Audio),
         }
     }
 
@@ -176,6 +189,14 @@ impl RawRuntime {
             .generate(&request, HeaderMap::new())
             .await
             .context("failed to generate an image through the Raw ChatGPT login")
+    }
+
+    pub(crate) async fn edit_image(&self, request: ImageEditRequest) -> Result<ImageResponse> {
+        let api_auth = self.refreshed_api_auth().await?;
+        ImagesClient::new(self.transport.clone(), self.api_provider.clone(), api_auth)
+            .edit(&request, HeaderMap::new())
+            .await
+            .context("failed to edit an image through the Raw ChatGPT login")
     }
 
     pub(crate) async fn stream_prompt<F>(
@@ -458,4 +479,32 @@ fn output_text(item: &ResponseItem) -> Option<String> {
         .collect::<Vec<_>>()
         .join("");
     (!text.is_empty()).then_some(text)
+}
+
+pub(crate) fn normalize_requested_model_selector(requested: Option<&str>) -> Option<&str> {
+    let trimmed = requested.map(str::trim).filter(|value| !value.is_empty())?;
+    (!trimmed.eq_ignore_ascii_case("auto")).then_some(trimmed)
+}
+
+pub(crate) fn select_effective_model_slug(
+    requested: Option<&str>,
+    configured_default: Option<&str>,
+    catalog: &[ModelPreset],
+) -> Option<String> {
+    if let Some(explicit) = normalize_requested_model_selector(requested) {
+        return Some(explicit.to_string());
+    }
+    if let Some(configured) = normalize_requested_model_selector(configured_default)
+        && (catalog.is_empty()
+            || catalog
+                .iter()
+                .any(|preset| preset.model.eq_ignore_ascii_case(configured)))
+    {
+        return Some(configured.to_string());
+    }
+    catalog
+        .iter()
+        .find(|preset| preset.is_default)
+        .or_else(|| catalog.first())
+        .map(|preset| preset.model.clone())
 }

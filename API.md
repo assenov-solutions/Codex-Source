@@ -73,18 +73,20 @@ The process runs in the foreground and stops on `Ctrl+C`.
 
 | Method | Path                     | Purpose                                               |
 | ------ | ------------------------ | ----------------------------------------------------- |
-| `GET`  | `/healthz`               | Process liveness; always unauthenticated              |
-| `GET`  | `/readyz`                | Current Raw login readiness                           |
-| `GET`  | `/v1/models`             | Text model catalog plus the configured image-model ID |
-| `POST` | `/v1/responses`          | Responses JSON or typed SSE                           |
-| `POST` | `/v1/chat/completions`   | Chat Completions JSON or SSE                          |
-| `POST` | `/v1/images/generations` | Subscription-backed base64 image generation           |
+| `GET`  | `/healthz`                 | Process liveness; always unauthenticated                                        |
+| `GET`  | `/readyz`                  | Current Raw login readiness, audio, and image generation/edit capability flags  |
+| `GET`  | `/v1/models`               | Model catalog with audio, vision, `supports_image_generation`, `supports_image_edit`, and `?capability=...` |
+| `POST` | `/v1/responses`            | Responses JSON or typed SSE (`"model": "auto"`, vision, image gen/edit, STT)    |
+| `POST` | `/v1/chat/completions`     | Chat Completions JSON or SSE (`"model": "auto"`, vision, and `input_audio` STT) |
+| `POST` | `/v1/images/generations`   | Subscription-backed base64 image generation                                     |
+| `POST` | `/v1/images/edits`         | Subscription-backed multipart or JSON (`1..4` images) base64 image editing      |
+| `POST` | `/v1/audio/transcriptions` | Multipart or raw `audio/*` speech-to-text when `CODEX_RAW_STT_URL` is set       |
 
 `/readyz` returns HTTP 503 when the isolated Raw login is unavailable. Listing
 an image-model ID does not guarantee that the account can use it on every
 endpoint. Inference requests return HTTP 429 rather than queueing when all
-configured concurrency slots are occupied. Request bodies are limited to 32 MiB
-so they can carry validated base64 image inputs. Inference POST requests
+configured concurrency slots are occupied. Request bodies are limited to 36 MiB
+so they can carry up to 24 MiB of validated base64 image inputs. Inference POST requests
 carrying any browser `Origin` header are rejected with HTTP 403.
 
 ### Quick requests
@@ -216,8 +218,9 @@ precedence over the alias.
 - `input` as a string or supported text, user-image, reasoning, function-call,
   and function-call-output items;
 - caller-owned `instructions`;
-- function `tools`;
-- `tool_choice` values `none`, `auto`, or `required`;
+- function `tools`, or the strict single-shot `image_generation` tool;
+- `tool_choice` values `none`, `auto`, or `required`; the image path also
+  accepts `{"type":"image_generation"}`;
 - `parallel_tool_calls`;
 - `reasoning.effort`;
 - `service_tier`;
@@ -252,7 +255,7 @@ Image inputs are accepted only in user messages. Responses uses
 `{"type":"input_image","image_url":"..."}`; Chat Completions uses
 `{"type":"image_url","image_url":{"url":"..."}}`. URLs must be HTTPS or base64
 PNG, JPEG, WEBP, or GIF data URLs. A request may contain at most 10 images;
-remote URLs are capped at 8 KiB and data URLs at 3 MiB each. Responses Lite
+remote URLs are capped at 8 KiB and data URLs at 21 MiB each. Responses Lite
 forwards images but omits the unsupported `detail` setting.
 
 For SDK compatibility, the text routes accept and discard these model
@@ -278,15 +281,35 @@ curl -sS http://127.0.0.1:8080/v1/images/generations \
 
 The route supports a non-empty `prompt`, `n` from 1 through 4, supported
 `quality`, `size`, and `background` values, and
-`response_format="b64_json"`. It returns base64 image data and resolved image
-metadata. Account and model availability still apply.
+`response_format="b64_json"`. Host chat models (`gpt-5.6-luna`, `gpt-6-astra`,
+`gpt-5.4-mini`, `auto`) resolve automatically to `gpt-image-2`. It returns
+base64 image data and resolved image metadata. Account and model availability
+still apply.
+
+`POST /v1/images/edits` edits or cleans 1 through 4 input images (magic-byte
+verified PNG, JPEG, or WebP, up to 15 MiB per image and 24 MiB combined) via
+either `multipart/form-data` (`image` / `image[]` file parts + `prompt`) or
+`application/json` (`images` / `image` `data:image/...;base64,...` data URLs +
+`prompt`; external HTTP(S) URLs are rejected).
+
+Clients that require a Responses output item can instead send one user
+`input_text` (plus optional 1 through 4 base64 `data:image/(png|jpeg|webp)`
+`input_image` parts for image editing), a sole `{"type":"image_generation"}`
+tool, `tool_choice` (`{"type":"image_generation"}`, `"auto"`, or omitted), and
+`stream: false` to `POST /v1/responses`. Raw calls `gpt-image-2` (`generate` or
+`edit`) directly and returns one completed `image_generation_call` whose
+`result` is Base64 image data. This compatibility path does not run the
+request's text model first. It rejects streaming, external HTTP(S) edit URLs,
+mixed tools, instructions, reasoning settings, and service-tier settings; its
+`revised_prompt` and `usage` are `null`.
 
 ### Intentionally unsupported behavior
 
 The current text routes reject or do not implement:
 
 - stateful `store: true` and `previous_response_id`;
-- built-in web, shell, file, MCP, or agent tools;
+- built-in web, shell, file, MCP, or agent tools other than the strict
+  image-generation compatibility path;
 - structured-output enforcement;
 - background text jobs;
 - automatic execution of caller-defined functions.

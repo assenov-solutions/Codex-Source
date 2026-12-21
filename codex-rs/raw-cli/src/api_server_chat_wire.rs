@@ -7,6 +7,8 @@ use serde::Deserialize;
 use serde_json::Map;
 use serde_json::Value;
 
+use crate::api_server_audio::parse_chat_audio_part;
+use crate::api_server_audio::validate_output_modalities;
 use crate::api_server_vision::validate_and_count_image;
 use crate::api_server_wire::ApiError;
 use crate::api_server_wire::ParsedChatRequest;
@@ -43,6 +45,7 @@ struct ChatDto {
     stream_options: Option<StreamOptionsDto>,
     service_tier: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
+    modalities: Option<Value>,
     n: Option<u32>,
     store: Option<bool>,
     #[serde(flatten)]
@@ -66,6 +69,7 @@ pub(crate) fn parse_chat_request(value: Value) -> WireResult<ParsedChatRequest> 
     if dto.store == Some(true) {
         return Err(unsupported("store"));
     }
+    validate_output_modalities(dto.modalities.as_ref())?;
     reject_extra(&dto.extra, "", FILTERED_MODEL_PARAMETERS)?;
     let options = dto.stream_options.unwrap_or_default();
     reject_extra(&options.extra, "stream_options.", &[])?;
@@ -124,6 +128,7 @@ fn flatten_chat_tools(tools: Option<Vec<Value>>) -> WireResult<Option<Vec<Value>
 fn parse_chat_messages(values: Vec<Value>) -> WireResult<Vec<ResponseItem>> {
     let mut input = Vec::new();
     let mut image_count = 0;
+    let mut audio_count = 0;
     for (index, value) in values.into_iter().enumerate() {
         let mut object = value
             .as_object()
@@ -158,6 +163,7 @@ fn parse_chat_messages(values: Vec<Value>) -> WireResult<Vec<ResponseItem>> {
                             ChatContentKind::TextInput
                         },
                         &mut image_count,
+                        &mut audio_count,
                     )?,
                 ));
             }
@@ -172,7 +178,13 @@ fn parse_chat_messages(values: Vec<Value>) -> WireResult<Vec<ResponseItem>> {
                 if content.is_some() {
                     input.push(message(
                         "assistant",
-                        content_items(content, index, ChatContentKind::Output, &mut image_count)?,
+                        content_items(
+                            content,
+                            index,
+                            ChatContentKind::Output,
+                            &mut image_count,
+                            &mut audio_count,
+                        )?,
                     ));
                 }
                 if let Some(calls) = calls {
@@ -274,6 +286,7 @@ fn content_items(
     index: usize,
     content_kind: ChatContentKind,
     image_count: &mut usize,
+    audio_count: &mut usize,
 ) -> WireResult<Vec<ContentItem>> {
     let value = value.ok_or_else(|| invalid_message(index, "content is required"))?;
     if let Value::String(text) = value {
@@ -334,6 +347,9 @@ fn content_items(
                         image_url: image_url.to_string(),
                         detail,
                     })
+                }
+                Some("input_audio") if matches!(content_kind, ChatContentKind::UserInput) => {
+                    parse_chat_audio_part(object, audio_count, "messages")
                 }
                 Some(_) | None => Err(invalid_message(index, "unsupported message content part")),
             }

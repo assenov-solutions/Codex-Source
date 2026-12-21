@@ -7,10 +7,14 @@ use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::api_server_audio::normalize_responses_audio_or_file_part;
+use crate::api_server_audio::validate_output_modalities;
 use crate::api_server_vision::validate_and_count_image;
 use crate::api_server_wire_validation::validate_tool_call_sequence;
 
 type WireResult<T> = Result<T, ApiError>;
+
+pub(crate) const IMAGE_GENERATION_TOOL_TYPE: &str = "image_generation";
 
 const FILTERED_MODEL_PARAMETERS: &[&str] = &[
     "frequency_penalty",
@@ -87,6 +91,7 @@ struct ResponsesDto {
     stream: Option<bool>,
     service_tier: Option<String>,
     reasoning: Option<ReasoningDto>,
+    modalities: Option<Value>,
     previous_response_id: Option<Value>,
     store: Option<bool>,
     #[serde(flatten)]
@@ -110,6 +115,7 @@ pub(crate) fn parse_responses_request(value: Value) -> WireResult<ParsedRequest>
     if dto.store == Some(true) {
         return Err(unsupported("store"));
     }
+    validate_output_modalities(dto.modalities.as_ref())?;
     reject_extra(&dto.extra, "", FILTERED_MODEL_PARAMETERS)?;
     let reasoning = dto.reasoning.unwrap_or_default();
     reject_extra(&reasoning.extra, "reasoning.", &[])?;
@@ -186,10 +192,16 @@ pub(crate) fn parse_tool_choice(
         Some(Value::String(value)) if matches!(value.as_str(), "none" | "auto" | "required") => {
             value
         }
+        Some(Value::Object(object))
+            if is_image_generation_tool_choice(&object)
+                && tools.is_some_and(is_single_image_generation_tool) =>
+        {
+            IMAGE_GENERATION_TOOL_TYPE.to_string()
+        }
         Some(_) => {
             return Err(invalid(
                 "tool_choice",
-                "'tool_choice' must be 'none', 'auto', or 'required'.",
+                "'tool_choice' must be 'none', 'auto', 'required', or an image_generation object for the dedicated image path.",
             ));
         }
     };
@@ -213,10 +225,11 @@ fn parse_responses_input(value: Value) -> WireResult<Vec<ResponseItem>> {
         return Err(invalid("input", "'input' must not be empty."));
     }
     let mut image_count = 0;
+    let mut audio_count = 0;
     items
         .into_iter()
         .enumerate()
-        .map(|(index, value)| parse_response_item(index, value, &mut image_count))
+        .map(|(index, value)| parse_response_item(index, value, &mut image_count, &mut audio_count))
         .collect()
 }
 
@@ -224,6 +237,7 @@ fn parse_response_item(
     index: usize,
     mut value: Value,
     image_count: &mut usize,
+    audio_count: &mut usize,
 ) -> WireResult<ResponseItem> {
     let object = value
         .as_object_mut()
@@ -265,7 +279,7 @@ fn parse_response_item(
                 format!("Unsupported message role '{role}'."),
             ));
         }
-        normalize_message_content(object, &role, image_count)?;
+        normalize_message_content(object, &role, image_count, audio_count)?;
     }
     let item: ResponseItem = serde_json::from_value(value)
         .map_err(|error| invalid("input", format!("Invalid input item {index}: {error}")))?;
@@ -279,6 +293,7 @@ fn normalize_message_content(
     object: &mut Map<String, Value>,
     role: &str,
     image_count: &mut usize,
+    audio_count: &mut usize,
 ) -> WireResult<()> {
     let content = object
         .get_mut("content")
@@ -317,6 +332,8 @@ fn normalize_message_content(
             }) {
                 return Err(unsupported(&format!("input.content.{field}")));
             }
+        } else if matches!(kind, "input_audio" | "input_file") {
+            normalize_responses_audio_or_file_part(part, role, audio_count)?;
         } else if !matches!(kind, "input_text" | "output_text") {
             return Err(invalid(
                 "input",
@@ -329,6 +346,27 @@ fn normalize_message_content(
 
 fn validate_responses_tools(tools: Option<Vec<Value>>) -> WireResult<Option<Vec<Value>>> {
     let Some(tools) = tools else { return Ok(None) };
+    if tools.iter().any(is_image_generation_tool) {
+        if !is_single_image_generation_tool(&tools) {
+            return Err(invalid(
+                "tools",
+                "The image_generation tool must be the only tool in the request.",
+            ));
+        }
+        let Some(object) = tools[0].as_object() else {
+            return Err(invalid("tools", "Each tool must be an object."));
+        };
+        if let Some((field, _)) = object.iter().find(|(field, value)| {
+            !matches!(field.as_str(), "type" | "size" | "quality" | "background")
+                && !value.is_null()
+        }) {
+            return Err(invalid(
+                "tools",
+                format!("Unsupported image_generation tool field '{field}'."),
+            ));
+        }
+        return Ok(Some(tools));
+    }
     for tool in &tools {
         let object = tool
             .as_object()
@@ -339,6 +377,22 @@ fn validate_responses_tools(tools: Option<Vec<Value>>) -> WireResult<Option<Vec<
         validate_function(object)?;
     }
     Ok(Some(tools))
+}
+
+fn is_image_generation_tool(tool: &Value) -> bool {
+    tool.as_object()
+        .and_then(|object| object.get("type"))
+        .and_then(Value::as_str)
+        == Some(IMAGE_GENERATION_TOOL_TYPE)
+}
+
+fn is_single_image_generation_tool(tools: &[Value]) -> bool {
+    tools.len() == 1 && is_image_generation_tool(&tools[0])
+}
+
+fn is_image_generation_tool_choice(choice: &Map<String, Value>) -> bool {
+    choice.len() == 1
+        && choice.get("type").and_then(Value::as_str) == Some(IMAGE_GENERATION_TOOL_TYPE)
 }
 
 pub(crate) fn validate_function(function: &Map<String, Value>) -> WireResult<()> {

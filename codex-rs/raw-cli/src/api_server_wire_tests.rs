@@ -574,3 +574,73 @@ fn renders_chat_text_and_tool_calls() {
     assert_eq!(tool["choices"][0]["finish_reason"], "tool_calls");
     assert_eq!(tool["usage"]["completion_tokens"], 11);
 }
+
+#[test]
+fn parses_chat_and_responses_audio_inputs_and_text_modalities_while_rejecting_audio_output_or_pdf()
+{
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
+    let wav_b64 = STANDARD.encode(crate::api_server_audio::tests_support_wav_bytes_for_wire());
+
+    let chat = parse_chat_request(json!({
+        "model": "auto",
+        "modalities": ["text"],
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Transcribe:"},
+                {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}
+            ]
+        }]
+    }))
+    .expect("parse Chat audio request");
+    assert_eq!(chat.request.model.as_deref(), Some("auto"));
+    assert!(matches!(
+        &chat.request.input[0],
+        ResponseItem::Message { content, .. }
+            if matches!(&content[1], ContentItem::InputAudio { audio_url } if audio_url.starts_with("data:audio/wav;"))
+    ));
+
+    let responses = parse_responses_request(json!({
+        "model": "auto",
+        "modalities": ["text"],
+        "input": [{
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_file",
+                    "filename": "clip.wav",
+                    "file_data": format!("data:audio/wav;base64,{wav_b64}")
+                }
+            ]
+        }]
+    }))
+    .expect("parse Responses audio input_file request");
+    assert!(matches!(
+        &responses.input[0],
+        ResponseItem::Message { content, .. }
+            if matches!(&content[0], ContentItem::InputAudio { audio_url } if audio_url.contains("name=clip.wav"))
+    ));
+
+    let audio_out = parse_chat_request(json!({
+        "modalities": ["text", "audio"],
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .expect_err("audio output modality must fail");
+    assert_eq!(audio_out.param.as_deref(), Some("modalities"));
+
+    let pdf_b64 = STANDARD.encode(b"%PDF-1.7\n1 0 obj");
+    let pdf_err = parse_responses_request(json!({
+        "input": [{
+            "role": "user",
+            "content": [{
+                "type": "input_file",
+                "filename": "doc.pdf",
+                "file_data": pdf_b64
+            }]
+        }]
+    }))
+    .expect_err("PDF input_file must be rejected");
+    assert_eq!(pdf_err.param.as_deref(), Some("input"));
+}

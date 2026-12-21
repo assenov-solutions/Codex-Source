@@ -23,6 +23,7 @@ axum = { workspace = true, default-features = false, features = [
     "json",
     "tokio",
 ] }
+base64 = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 codex-api = { workspace = true }
 codex-http-client = { workspace = true }

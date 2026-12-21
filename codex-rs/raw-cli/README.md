@@ -48,9 +48,10 @@ Every change to this crate should preserve these properties:
 | `src/app_server.rs`                 | JSONL process lifecycle, thread handles, and sequential turns                                                         |
 | `src/app_server_wire.rs`            | Small app-server parsers and response/notification builders                                                           |
 | `src/api_server.rs`                 | Axum router, listen-scope warning, concurrency, and request execution                                                 |
+| `src/api_server_audio.rs`           | Upstream OpenAI-compatible STT bridge, `/v1/audio/transcriptions`, and `input_audio` / audio `input_file` translation |
 | `src/api_server_wire.rs`            | Responses request parsing and public wire types                                                                       |
 | `src/api_server_chat_wire.rs`       | Chat message and tool translation into Responses items                                                                |
-| `src/api_server_image_wire.rs`      | Image generation request validation and response mapping                                                              |
+| `src/api_server_image_wire.rs`      | Image generation and multipart/JSON image-edit validation and response mapping                                        |
 | `src/api_server_response.rs`        | Non-streaming Responses and Chat result mapping                                                                       |
 | `src/api_server_stream.rs`          | Typed Responses SSE lifecycle                                                                                         |
 | `src/api_server_chat_stream.rs`     | Chat Completions chunks, usage, and `[DONE]`                                                                          |
@@ -205,9 +206,11 @@ API Provider
 One-shot mode creates one runtime per process. App-server and API-server create
 one runtime and reuse it across sequential or concurrent turns.
 
-`resolve_model` uses an explicit model when supplied; otherwise it asks the
-model manager for the active catalog default. It also records whether the model
-uses Responses Lite and its known context window.
+`resolve_model` uses an explicit model when supplied, or dynamically resolves
+`"auto"` / omitted models against the active 300-second TTL catalog default
+(automatically falling back to the live catalog default if a startup `--model`
+has been retired upstream). It also records whether the model uses Responses
+Lite, its known context window, and whether it natively advertises audio input.
 
 ## Minimal one-shot request
 
@@ -290,7 +293,28 @@ GET  /v1/models
 POST /v1/responses
 POST /v1/chat/completions
 POST /v1/images/generations
+POST /v1/images/edits
+POST /v1/audio/transcriptions
 ```
+
+`GET /v1/models` emits `name`, `supports_audio`, `supports_images`,
+`supports_image_generation`, `supports_image_edit`, and
+`capabilities: { audio_input, image_input, image_generation, image_edit }`, and
+supports `?capability=audio|image|image_generation|image_edit|text` filtering
+(returning HTTP 400 on unknown capability filters). `/readyz` likewise exposes
+`image_generation` and `image_edit` readiness flags based on the live isolated
+Raw authentication check.
+
+When `--stt-url` / `CODEX_RAW_STT_URL` (plus optional `CODEX_RAW_STT_API_TOKEN`,
+`CODEX_RAW_STT_MODEL="auto"`, `CODEX_RAW_STT_LANGUAGE`, and
+`CODEX_RAW_STT_FALLBACK_TO_AUTO=true`) is configured, `codex-raw` enables
+`POST /v1/audio/transcriptions` (multipart and raw `audio/*` uploads up to
+15 MiB across WAV, MP3, WebM, M4A/MP4, OGG/Opus, FLAC, AAC, and AIFF, with
+automatic host chat-model substitution and 404 retired-model fallback) and
+automatically transcribes `input_audio` and inline audio `input_file` blocks in
+`/v1/chat/completions` and `/v1/responses` (`"modalities": ["text"]`). When STT
+is unconfigured, audio endpoints and audio blocks return HTTP 503
+`audio_transcription_not_configured`.
 
 Startup accepts a concurrency limit from 1 through 256 and rejects bearer
 tokens outside the documented length/alphabet. The safe listen default is
@@ -300,7 +324,8 @@ interfaces, while `--listen [::]:8080` binds IPv6 interfaces and may also accept
 IPv4 depending on the OS. Raw refuses either non-loopback bind unless
 `--api-token` or `CODEX_RAW_API_TOKEN` is configured. Remote clients must replace
 the wildcard address with the machine's real LAN IP or DNS name. The request
-body limit is 32 MiB. A non-blocking semaphore returns HTTP 429 when all inference
+body limit is 36 MiB (accommodating up to 24 MiB of combined decoded images in
+Base64 JSON). A non-blocking semaphore returns HTTP 429 when all inference
 slots are occupied.
 
 When a token is configured, `Authorization: Bearer TOKEN` is required for
@@ -337,9 +362,10 @@ accepted upstream.
 
 | Endpoint                 | Supported fields and behavior                                                                                                                                                                                                                                                                                                                                           |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/v1/responses`          | `model`; required `input` string or supported text/user-image/reasoning/function-call item array; `instructions`; function `tools`; `tool_choice` = `none`, `auto`, or `required`; `parallel_tool_calls` (default `true`); `reasoning.effort`; non-empty `service_tier`; `stream` (default `false`); `store` omitted, `null`, or `false`                                        |
+| `/v1/responses`          | `model`; required `input` string or supported text/user-image/reasoning/function-call item array; `instructions`; function `tools`; strict single-shot `image_generation`; `tool_choice` = `none`, `auto`, `required`, or the exact image-generation object; `parallel_tool_calls` (default `true`); `reasoning.effort`; non-empty `service_tier`; `stream` (default `false`); `store` omitted, `null`, or `false` |
 | `/v1/chat/completions`   | `model`; non-empty text/user-image/function-tool-loop `messages`; function `tools`; `tool_choice` = `none`, `auto`, or `required`; `parallel_tool_calls` (default `true`); `reasoning_effort`; non-empty `service_tier`; `stream` (default `false`); `stream_options.include_usage` (default `false`); `n` omitted or `1`; `store` omitted, `null`, or `false`                  |
-| `/v1/images/generations` | required non-empty `prompt`; `model` (default `gpt-image-2`); `n` from 1 to 4; `quality` = `auto` (default), `low`, `medium`, or `high`; non-empty model-supported `size` such as `auto` (default), `1024x1024`, `1536x1024`, or `1024x1536`; `background` = `auto` (default), `opaque`, or `transparent` on supporting models; `response_format` omitted or `b64_json` |
+| `/v1/images/generations` | required non-empty `prompt`; `model` (default `gpt-image-2`; host chat models resolve to `gpt-image-2`); `n` from 1 to 4; `quality` = `auto` (default), `low`, `medium`, or `high`; non-empty model-supported `size` such as `auto` (default), `1024x1024`, `1536x1024`, or `1024x1536`; `background` = `auto` (default), `opaque`, or `transparent` on supporting models; `response_format` omitted or `b64_json` |
+| `/v1/images/edits`       | `multipart/form-data` (`1..4` `image` / `image[]` PNG, JPEG, or WebP parts, `<= 15 MiB` each, `<= 24 MiB` total) or `application/json` (`images` / `image` `data:image/(png\|jpeg\|webp);base64,...` entries; external HTTP(S) URLs rejected); required non-empty `prompt`; `model`, `n`, `quality`, `size`, `background`, and `response_format` matching `/v1/images/generations` |
 
 Known reasoning effort spellings are `none`, `minimal`, `low`, `medium`,
 `high`, `xhigh`, `max`, and `ultra`. The parser also forwards other non-empty
@@ -348,8 +374,10 @@ When omitted, Raw does not invent a reasoning effort; the upstream model default
 applies. `service_tier` is likewise an upstream value and is not silently
 defaulted by Raw.
 
-`tool_choice` defaults to `auto` when non-empty function tools are supplied and
-to `none` otherwise.
+`tool_choice` defaults to `auto` when non-empty tools are supplied and to
+`none` otherwise. The image-generation compatibility path also accepts the
+exact object `{"type":"image_generation"}` and treats omitted/`auto` as forced
+generation.
 
 The text routes are stateless. `store` is always false, and callers must replay
 the prior output and any matching function result on a subsequent tool-loop
@@ -362,8 +390,9 @@ false because that transport packs caller tools into developer input items.
 User messages may include at most 10 validated image inputs. Responses accepts
 `input_image` content and Chat Completions accepts `image_url` content. Each
 URL must use HTTPS or a base64 PNG, JPEG, WEBP, or GIF data URL; remote URLs
-are capped at 8 KiB and data URLs at 3 MiB. Responses Lite omits image
-`detail`, which that transport does not support.
+are capped at 8 KiB and data URLs at 21 MiB (supporting up to 15 MiB decoded
+document scans). Responses Lite omits image `detail`, which that transport does
+not support.
 
 For SDK compatibility, the text routes accept and discard these controls:
 `frequency_penalty`, `logprobs`, `max_completion_tokens`,
@@ -371,8 +400,8 @@ For SDK compatibility, the text routes accept and discard these controls:
 `seed`, `stop`, `temperature`, `top_logprobs`, and `top_p`. Other unsupported
 non-null fields are rejected, including `model_verbosity`/`text.verbosity`,
 `reasoning.summary`, `background` text jobs, stateful `store: true`,
-`previous_response_id`, named/object `tool_choice`, and built-in
-web/shell/MCP tools.
+`previous_response_id`, named/object `tool_choice` outside the strict
+image-generation path, and built-in web/shell/MCP tools.
 
 Although the public HTTP response can be non-streaming, the ChatGPT backend
 transport itself uses a stream and Raw collects it when `stream` is false.
@@ -438,11 +467,15 @@ resolved `background`, `quality`, and `size`, plus:
 ```
 
 `gpt-image-2` is the default and subscription-backed model used by this source
-tree. A different non-empty image model ID is forwarded, but the ChatGPT backend
-may reject models unavailable to the logged-in account. Image edits are not
-exposed by this minimal route. Treat `size`, `quality`, and `background` as
-upstream controls and inspect the returned metadata for the resolved result; the
-subscription backend can return a different output size.
+tree. Host chat model IDs (such as `gpt-5.6-luna`, `gpt-6-astra`,
+`gpt-5.4-mini`, or `auto`) automatically resolve to `gpt-image-2`; an explicit
+`gpt-image-*` model ID is forwarded as-is, subject to account availability.
+`POST /v1/images/edits` exposes subscription-backed single- and multi-image
+editing (`1..4` magic-byte-verified PNG, JPEG, or WebP inputs, `<= 15 MiB` per
+image and `<= 24 MiB` aggregate decoded bytes; external HTTP(S) URLs are
+rejected to prevent server-side fetch). Treat `size`, `quality`, and
+`background` as upstream controls and inspect the returned metadata for the
+resolved result; the subscription backend can return a different output size.
 
 `gpt-image-2` does not support native `background=transparent`; that setting is
 only for a model that supports transparency. Its explicit requested dimensions
@@ -451,6 +484,36 @@ ratio no greater than 3:1, and 655,360 to 8,294,400 total pixels. Raw forwards
 non-empty sizes and lets the backend validate them. The current low-level
 `ImageResponse` retains the base64 image and resolved metadata, but not upstream
 image usage or `output_format`.
+
+The Responses route also exposes a deliberately narrow adapter for clients
+such as CreditlandAI that expect the hosted `image_generation` tool shape. It
+accepts a sole `image_generation` tool, one user message, one non-empty
+`input_text` part, and optionally 1 through 4 base64 `data:image/(png|jpeg|webp)`
+`input_image` parts (which dispatch `ImagesClient::edit` instead of
+`ImagesClient::generate`). Use this explicit request form:
+
+```json
+{
+  "model": "gpt-5.6-sol",
+  "input": [{
+    "role": "user",
+    "content": [{"type": "input_text", "text": "Draw a blue square"}]
+  }],
+  "tools": [{"type": "image_generation"}],
+  "tool_choice": {"type": "image_generation"},
+  "stream": false
+}
+```
+
+Raw validates this shape, then directly calls `gpt-image-2` (`generate` when
+no `input_image` items are present, or `edit` when `1..4` `input_image` data
+URLs accompany `input_text`); it does not run a `gpt-5.6-sol` reasoning turn
+first. The response keeps the requested text-model ID for client compatibility
+and contains one completed `image_generation_call` with inline Base64 image
+data. Its `revised_prompt` and `usage` are `null` because the direct Images
+response does not provide those values. Streaming, external HTTP(S) edit URLs,
+mixed tools, instructions, reasoning options, and service-tier controls are
+rejected on this path.
 
 PowerShell example that generates and saves a PNG:
 

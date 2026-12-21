@@ -132,6 +132,7 @@ fn api_server_is_a_real_subcommand() {
             listen,
             max_concurrency: 4,
             api_token: _,
+            stt: _,
         } if listen.to_string() == "0.0.0.0:0"
     ));
 }
@@ -269,6 +270,7 @@ fn resolved_model(use_responses_lite: bool) -> ResolvedRawModel {
         slug: "gpt-test".to_string(),
         use_responses_lite,
         context_window: Some(128_000),
+        supports_native_audio: false,
     }
 }
 

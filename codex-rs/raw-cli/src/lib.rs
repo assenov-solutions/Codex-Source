@@ -30,11 +30,13 @@ use codex_protocol::auth::AuthMode;
 use crate::runtime::RawRuntime;
 
 mod api_server;
+mod api_server_audio;
 mod api_server_chat_stream;
 mod api_server_chat_wire;
 mod api_server_http_stream;
 mod api_server_image_wire;
 mod api_server_response;
+mod api_server_responses_image_generation;
 mod api_server_stream;
 mod api_server_vision;
 mod api_server_wire;
@@ -66,25 +68,34 @@ const API_SERVER_AFTER_HELP: &str = r#"HTTP endpoints:
   POST /v1/responses
   POST /v1/chat/completions
   POST /v1/images/generations
+  POST /v1/images/edits
+  POST /v1/audio/transcriptions
 
 Responses JSON settings:
-  model, input, instructions, tools (function only), tool_choice
+  model, input, instructions, tools (function plus strict image_generation), tool_choice
   parallel_tool_calls, reasoning.effort, service_tier, stream, store=false
   input accepts a string or supported text/reasoning/function-call item array.
   Known reasoning efforts: none, minimal, low, medium, high, xhigh, max, ultra.
   tool_choice accepts none, auto, or required; its default is auto with tools,
   otherwise none. Responses Lite forces parallel_tool_calls=false. Raw returns
   tool calls but never executes them. Effort/tier support is model-dependent.
+  A sole image_generation tool with one user input_text (plus optional 1-4
+  base64 data:image/(png|jpeg|webp) input_image items) is a forced,
+  non-streaming compatibility path that calls gpt-image-2 generate/edit and
+  returns image_generation_call.
 
 Chat Completions JSON settings:
   model, messages, tools (function only), tool_choice, parallel_tool_calls
   reasoning_effort, service_tier, stream, stream_options.include_usage, n=1,
   store=false. Messages may carry text and function-tool loop items.
 
-Image generation JSON settings:
-  prompt (required), model (default: gpt-image-2), n (1-4)
-  quality (default auto; low, medium, high)
-  size (default auto or a model-supported WIDTHxHEIGHT; validated upstream)
+Image generation and editing settings:
+  prompt (required), model (default: gpt-image-2; host chat models resolve to
+  gpt-image-2), n (1-4), quality (default auto; low, medium, high), size
+  (default auto or a model-supported WIDTHxHEIGHT; validated upstream)
+  /v1/images/edits accepts multipart/form-data (1-4 image/image[] PNG/JPEG/WebP
+  parts, <=15 MiB each, <=24 MiB combined) or application/json (images/image
+  data:image/...;base64,... entries; external HTTP(S) URLs rejected).
   gpt-image-2 requested size: edges multiple of 16, max 3840, aspect at most
   3:1, and 655360-8294400 total pixels.
   background (default auto; opaque; transparent on supporting models only)
@@ -95,6 +106,10 @@ Image generation JSON settings:
 Examples:
   Text:  POST /v1/responses {"model":"gpt-5.4-mini","input":"hello"}
   Image: POST /v1/images/generations {"prompt":"a glass city at dawn"}
+  Edit:  POST /v1/images/edits (multipart/form-data or JSON data-URL images)
+  Responses image: POST /v1/responses with one input_text (and optional 1-4
+    input_image data URLs), tools set to [{"type":"image_generation"}], and
+    tool_choice set to {"type":"image_generation"}.
 
 Raw is stateless and never executes caller-defined function tools. Unsupported
 non-null settings are rejected, including model_verbosity, temperature, top_p,
@@ -179,6 +194,9 @@ enum RawCommand {
             value_name = "TOKEN"
         )]
         api_token: Option<String>,
+
+        #[command(flatten)]
+        stt: api_server_audio::SttCliOptions,
     },
 
     /// Treat an unrecognized command as a prompt, so `codex-raw hello` works.
@@ -229,6 +247,7 @@ async fn run_with_args(args: impl IntoIterator<Item = OsString>) -> Result<()> {
             listen,
             max_concurrency,
             api_token,
+            stt,
         } => {
             api_server::run(
                 raw_home.as_deref().context("Raw home was not prepared")?,
@@ -237,6 +256,7 @@ async fn run_with_args(args: impl IntoIterator<Item = OsString>) -> Result<()> {
                     listen,
                     max_concurrency,
                     api_token,
+                    stt,
                 },
             )
             .await

@@ -8,6 +8,70 @@ use serde_json::json;
 use crate::api_server_wire::ParsedChatRequest;
 use crate::api_server_wire::ParsedRequest;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelCatalogEntry {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) supports_text: bool,
+    pub(crate) supports_audio: bool,
+    pub(crate) supports_images: bool,
+    pub(crate) supports_image_generation: bool,
+    pub(crate) supports_image_edit: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapabilityFilter {
+    Audio,
+    Image,
+    ImageGeneration,
+    ImageEdit,
+    Text,
+}
+
+impl CapabilityFilter {
+    pub(crate) fn parse_query_pairs(pairs: &[(String, String)]) -> Result<Option<Self>, String> {
+        let mut found: Option<Self> = None;
+        for (key, value) in pairs {
+            if !key.eq_ignore_ascii_case("capability") {
+                continue;
+            }
+            if found.is_some() {
+                return Err("Only one capability query parameter is supported.".to_string());
+            }
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let parsed = match lower.as_str() {
+                "audio" | "audio_input" | "voice" => Self::Audio,
+                "image" | "images" | "image_input" | "vision" => Self::Image,
+                "image_generation" | "image_gen" => Self::ImageGeneration,
+                "image_edit" | "image_editing" => Self::ImageEdit,
+                "text" => Self::Text,
+                _ => {
+                    return Err(format!(
+                        "Unsupported capability filter '{trimmed}'. Supported values are audio, image, image_generation, image_edit and text."
+                    ));
+                }
+            };
+            found = Some(parsed);
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn matches(self, entry: &ModelCatalogEntry) -> bool {
+        match self {
+            Self::Audio => entry.supports_audio,
+            Self::Image => entry.supports_images,
+            Self::ImageGeneration => entry.supports_image_generation,
+            Self::ImageEdit => entry.supports_image_edit,
+            Self::Text => entry.supports_text,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn models_response(models: &[String], created: i64) -> Value {
     json!({
         "object": "list",
@@ -18,6 +82,34 @@ pub(crate) fn models_response(models: &[String], created: i64) -> Value {
                 "object": "model",
                 "created": created,
                 "owned_by": "openai",
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+pub(crate) fn models_catalog_response(entries: &[ModelCatalogEntry], created: i64) -> Value {
+    json!({
+        "object": "list",
+        "data": entries
+            .iter()
+            .map(|entry| json!({
+                "id": entry.id,
+                "object": "model",
+                "created": created,
+                "owned_by": "openai",
+                "name": entry.name,
+                "supports_text": entry.supports_text,
+                "supports_audio": entry.supports_audio,
+                "supports_images": entry.supports_images,
+                "supports_image_generation": entry.supports_image_generation,
+                "supports_image_edit": entry.supports_image_edit,
+                "capabilities": {
+                    "text_input": entry.supports_text,
+                    "audio_input": entry.supports_audio,
+                    "image_input": entry.supports_images,
+                    "image_generation": entry.supports_image_generation,
+                    "image_edit": entry.supports_image_edit,
+                },
             }))
             .collect::<Vec<_>>(),
     })

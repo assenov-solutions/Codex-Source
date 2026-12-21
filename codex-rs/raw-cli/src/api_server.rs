@@ -11,6 +11,7 @@ use anyhow::Result;
 use anyhow::bail;
 use axum::Json;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::Request;
 use axum::extract::State;
@@ -18,6 +19,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::http::HeaderValue;
 use axum::http::StatusCode;
+use axum::http::Uri;
 use axum::http::header::AUTHORIZATION;
 use axum::http::header::WWW_AUTHENTICATE;
 use axum::middleware;
@@ -29,6 +31,7 @@ use axum::routing::post;
 use codex_api::ApiError as CodexApiError;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::TokenUsage;
@@ -39,15 +42,31 @@ use tokio::net::TcpListener;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 
+use crate::api_server_audio::DEFAULT_MAX_AUDIO_BYTES;
+use crate::api_server_audio::SttCliOptions;
+use crate::api_server_audio::SttClient;
+use crate::api_server_audio::SttConfig;
+use crate::api_server_audio::audio_not_configured_error;
+use crate::api_server_audio::parse_query_params;
+use crate::api_server_audio::parse_transcription_http_request;
+use crate::api_server_audio::preprocess_audio_inputs;
+use crate::api_server_audio::write_transcription_http_response;
 use crate::api_server_chat_wire::parse_chat_request;
 use crate::api_server_http_stream::chat_sse;
 use crate::api_server_http_stream::responses_sse;
 use crate::api_server_image_wire::DEFAULT_IMAGE_MODEL;
-use crate::api_server_image_wire::image_generation_response;
+use crate::api_server_image_wire::image_generation_response as images_response;
+use crate::api_server_image_wire::parse_image_edit_http_request;
 use crate::api_server_image_wire::parse_image_generation_request;
+use crate::api_server_response::CapabilityFilter;
+use crate::api_server_response::ModelCatalogEntry;
 use crate::api_server_response::chat_response;
-use crate::api_server_response::models_response;
+use crate::api_server_response::models_catalog_response;
 use crate::api_server_response::responses_response;
+use crate::api_server_responses_image_generation::ImageGenerationInvocation;
+use crate::api_server_responses_image_generation::image_generation_invocation;
+use crate::api_server_responses_image_generation::image_generation_response;
+use crate::api_server_responses_image_generation::image_generation_result;
 use crate::api_server_wire::ApiError;
 use crate::api_server_wire::ParsedRequest;
 use crate::api_server_wire::parse_responses_request;
@@ -57,7 +76,7 @@ use crate::runtime::RawRuntime;
 use crate::runtime::RawStreamEvent;
 use crate::runtime::ResolvedRawModel;
 
-const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 36 * 1024 * 1024;
 const MAX_CONCURRENCY: usize = 256;
 const MIN_API_TOKEN_BYTES: usize = 32;
 const MAX_API_TOKEN_BYTES: usize = 512;
@@ -66,12 +85,14 @@ pub(crate) struct ApiServerOptions {
     pub(crate) listen: SocketAddr,
     pub(crate) max_concurrency: usize,
     pub(crate) api_token: Option<String>,
+    pub(crate) stt: SttCliOptions,
 }
 
 #[derive(Clone)]
 struct ApiState {
     runtime: RawRuntime,
-    default_model: ResolvedRawModel,
+    configured_default_model: Option<String>,
+    stt: Option<Arc<SttClient>>,
     inference_limit: Arc<Semaphore>,
     next_id: Arc<AtomicU64>,
 }
@@ -86,16 +107,22 @@ pub(crate) async fn run(
         options.max_concurrency,
         options.api_token.as_deref(),
     )?;
+    let stt = SttConfig::from_cli(&options.stt)?
+        .map(SttClient::new)
+        .transpose()?
+        .map(Arc::new);
     let api_token = options.api_token.map(Arc::<str>::from);
     let listener = TcpListener::bind(options.listen)
         .await
         .with_context(|| format!("failed to bind the Raw API server to {}", options.listen))?;
     let actual_address = listener.local_addr()?;
     let runtime = RawRuntime::new(raw_home).await?;
-    let default_model = runtime.resolve_model(default_model.as_deref()).await;
+    // Warm the initial model catalog snapshot without freezing default_model permanently.
+    let _ = runtime.resolve_model(default_model.as_deref()).await;
     let state = ApiState {
         runtime,
-        default_model,
+        configured_default_model: default_model,
+        stt,
         inference_limit: Arc::new(Semaphore::new(options.max_concurrency)),
         next_id: Arc::new(AtomicU64::new(1)),
     };
@@ -141,6 +168,8 @@ fn router(state: ApiState, api_token: Option<Arc<str>>) -> Router {
         .route("/v1/responses", post(create_response))
         .route("/v1/chat/completions", post(create_chat_completion))
         .route("/v1/images/generations", post(create_image_generation))
+        .route("/v1/images/edits", post(create_image_edit))
+        .route("/v1/audio/transcriptions", post(create_audio_transcription))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -155,11 +184,29 @@ async fn health() -> Json<Value> {
 }
 
 async fn ready(State(state): State<ApiState>) -> Response {
+    let audio_available = state.stt.is_some();
     match state.runtime.check_auth_ready().await {
-        Ok(()) => Json(json!({ "status": "ready" })).into_response(),
+        Ok(()) => Json(json!({
+            "status": "ready",
+            "capabilities": {
+                "audio_input": audio_available,
+                "audio_transcriptions": audio_available,
+                "image_generation": true,
+                "image_edit": true,
+            }
+        }))
+        .into_response(),
         Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "status": "not_ready" })),
+            Json(json!({
+                "status": "not_ready",
+                "capabilities": {
+                    "audio_input": audio_available,
+                    "audio_transcriptions": audio_available,
+                    "image_generation": false,
+                    "image_edit": false,
+                }
+            })),
         )
             .into_response(),
     }
@@ -220,13 +267,67 @@ fn unauthorized_response() -> Response {
     response
 }
 
-async fn list_models(State(state): State<ApiState>) -> Response {
+async fn list_models(State(state): State<ApiState>, uri: Uri) -> Response {
+    let query_pairs = parse_query_params(uri.query());
+    let capability = match CapabilityFilter::parse_query_pairs(&query_pairs) {
+        Ok(filter) => filter,
+        Err(message) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &message,
+                Some("capability"),
+                Some("invalid_request"),
+            );
+        }
+    };
+
     let models = state.runtime.list_models().await;
-    let mut model_ids = model_ids_with_effort_aliases(&models);
-    if !model_ids.iter().any(|model| model == DEFAULT_IMAGE_MODEL) {
-        model_ids.push(DEFAULT_IMAGE_MODEL.to_string());
+    let mut entries = model_catalog_entries(&models, state.stt.is_some());
+    if !entries.iter().any(|entry| entry.id == DEFAULT_IMAGE_MODEL) {
+        entries.push(ModelCatalogEntry {
+            id: DEFAULT_IMAGE_MODEL.to_string(),
+            name: "GPT Image 2".to_string(),
+            supports_text: false,
+            supports_audio: false,
+            supports_images: false,
+            supports_image_generation: true,
+            supports_image_edit: true,
+        });
     }
-    Json(models_response(&model_ids, unix_seconds())).into_response()
+    if let Some(filter) = capability {
+        entries.retain(|entry| filter.matches(entry));
+    }
+    Json(models_catalog_response(&entries, unix_seconds())).into_response()
+}
+
+async fn create_audio_transcription(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = browser_origin_rejection(&headers) {
+        return response;
+    }
+    let max_bytes = state
+        .stt
+        .as_deref()
+        .map_or(DEFAULT_MAX_AUDIO_BYTES, SttClient::max_upload_bytes);
+    let parsed = match parse_transcription_http_request(&headers, &uri, &body, max_bytes) {
+        Ok(parsed) => parsed,
+        Err(error) => return wire_error_response(error),
+    };
+    let Some(stt) = state.stt.as_deref() else {
+        return wire_error_response(audio_not_configured_error());
+    };
+    let _permit = match acquire_inference_permit(&state) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
+    match stt.transcribe(&parsed).await {
+        Ok(result) => write_transcription_http_response(&parsed, result),
+        Err(error) => wire_error_response(error),
+    }
 }
 
 async fn create_image_generation(
@@ -250,7 +351,29 @@ async fn create_image_generation(
         Err(response) => return response,
     };
     match state.runtime.generate_image(request).await {
-        Ok(response) => Json(image_generation_response(response)).into_response(),
+        Ok(response) => Json(images_response(response)).into_response(),
+        Err(error) => upstream_error_response(error),
+    }
+}
+
+async fn create_image_edit(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = browser_origin_rejection(&headers) {
+        return response;
+    }
+    let request = match parse_image_edit_http_request(&headers, &body) {
+        Ok(request) => request,
+        Err(error) => return wire_error_response(error),
+    };
+    let _permit = match acquire_inference_permit(&state) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
+    match state.runtime.edit_image(request).await {
+        Ok(response) => Json(images_response(response)).into_response(),
         Err(error) => upstream_error_response(error),
     }
 }
@@ -271,6 +394,10 @@ async fn create_response(
         Ok(request) => request,
         Err(error) => return wire_error_response(error),
     };
+    let image_generation = match image_generation_invocation(&request) {
+        Ok(image_generation) => image_generation,
+        Err(error) => return wire_error_response(error),
+    };
     let permit = match acquire_inference_permit(&state) {
         Ok(permit) => permit,
         Err(response) => return response,
@@ -281,6 +408,39 @@ async fn create_response(
     let model = resolve_model(&state, requested_model.as_deref()).await;
     let response_id = state.allocate_id("resp");
     let created = unix_seconds();
+    if let Some(image_generation) = image_generation {
+        let image_call = match image_generation {
+            ImageGenerationInvocation::Generate(req) => state.runtime.generate_image(req).await,
+            ImageGenerationInvocation::Edit(req) => state.runtime.edit_image(req).await,
+        };
+        let image = match image_call {
+            Ok(image) => image,
+            Err(error) => return upstream_error_response(error),
+        };
+        let result = match image_generation_result(image) {
+            Ok(result) => result,
+            Err(error) => return upstream_error_response(error),
+        };
+        let output_id = state.allocate_id("ig");
+        return Json(image_generation_response(
+            &response_id,
+            &output_id,
+            &model.slug,
+            created,
+            &request,
+            &result,
+        ))
+        .into_response();
+    }
+    if let Err(error) = preprocess_audio_inputs(
+        &mut request.input,
+        state.stt.as_deref(),
+        model.supports_native_audio,
+    )
+    .await
+    {
+        return wire_error_response(error);
+    }
     let stream = match state
         .runtime
         .start_api_response(runtime_request(&request, model.clone()))
@@ -334,6 +494,15 @@ async fn create_chat_completion(
     );
     request.request.reasoning_effort = reasoning_effort;
     let model = resolve_model(&state, requested_model.as_deref()).await;
+    if let Err(error) = preprocess_audio_inputs(
+        &mut request.request.input,
+        state.stt.as_deref(),
+        model.supports_native_audio,
+    )
+    .await
+    {
+        return wire_error_response(error);
+    }
     let response_id = state.allocate_id("chatcmpl");
     let created = unix_seconds();
     let stream = match state
@@ -414,11 +583,10 @@ fn runtime_request(request: &ParsedRequest, model: ResolvedRawModel) -> RawApiRe
 }
 
 async fn resolve_model(state: &ApiState, requested: Option<&str>) -> ResolvedRawModel {
-    if requested.is_none_or(|requested| requested == state.default_model.slug) {
-        state.default_model.clone()
-    } else {
-        state.runtime.resolve_model(requested).await
-    }
+    state
+        .runtime
+        .resolve_model_with_default(requested, state.configured_default_model.as_deref())
+        .await
 }
 
 fn model_alias_selection(
@@ -470,19 +638,43 @@ fn parse_reasoning_effort_alias(effort: &str) -> Option<ReasoningEffort> {
     }
 }
 
-fn model_ids_with_effort_aliases(models: &[ModelPreset]) -> Vec<String> {
+fn model_catalog_entries(models: &[ModelPreset], stt_configured: bool) -> Vec<ModelCatalogEntry> {
     models
         .iter()
         .flat_map(|model| {
-            std::iter::once(model.model.clone()).chain(
-                model.supported_reasoning_efforts.iter().map(|preset| {
-                    format!(
-                        "{} ({})",
-                        model.model,
-                        reasoning_effort_alias_label(&preset.effort)
-                    )
-                }),
-            )
+            let base_name = if model.display_name.trim().is_empty() {
+                model.model.clone()
+            } else {
+                model.display_name.clone()
+            };
+            let supports_text = model.input_modalities.is_empty()
+                || model.input_modalities.contains(&InputModality::Text);
+            let supports_images = model.input_modalities.contains(&InputModality::Image);
+            let supports_audio =
+                stt_configured || model.input_modalities.contains(&InputModality::Audio);
+
+            let base_entry = ModelCatalogEntry {
+                id: model.model.clone(),
+                name: base_name.clone(),
+                supports_text,
+                supports_audio,
+                supports_images,
+                supports_image_generation: true,
+                supports_image_edit: supports_images,
+            };
+            let aliases = model.supported_reasoning_efforts.iter().map(move |preset| {
+                let label = reasoning_effort_alias_label(&preset.effort);
+                ModelCatalogEntry {
+                    id: format!("{} ({label})", model.model),
+                    name: format!("{base_name} ({label})"),
+                    supports_text,
+                    supports_audio,
+                    supports_images,
+                    supports_image_generation: true,
+                    supports_image_edit: supports_images,
+                }
+            });
+            std::iter::once(base_entry).chain(aliases)
         })
         .collect()
 }
